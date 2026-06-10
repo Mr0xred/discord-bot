@@ -6,22 +6,14 @@ import re
 import datetime
 import logging
 import google.generativeai as genai
-from config import Config
+from config import Config, ChannelConfig
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger(__name__)
 
-genai.configure(api_key=Config.GEMINI_API_KEY)
-
-intents = discord.Intents.default()
-intents.message_content = True
-intents.guilds = True
-
-bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
-
 message_history = {}
 cooldown_tracker = {}
-last_activity_time = {}
+fallback_messages = []
 
 with open("pesan.txt", "r", encoding="utf-8") as f:
     fallback_messages = [line.strip() for line in f if line.strip()]
@@ -64,14 +56,12 @@ def human_delay(message_length=0):
         base += random.uniform(2, 5)
     elif message_length > 50:
         base += random.uniform(1, 3)
-    thinking = random.uniform(1, 4)
-    return base + thinking
+    return base + random.uniform(1, 4)
 
 def simulate_typing_delay(text):
     words = len(text.split())
     wpm = random.randint(40, 70)
-    seconds_per_word = 60 / wpm
-    return words * seconds_per_word
+    return (words * 60) / wpm
 
 def maybe_typo(text):
     if random.randint(1, 100) > Config.TYPO_CHANCE:
@@ -87,7 +77,7 @@ def maybe_typo(text):
         lambda w: w[:len(w)//2] + w[len(w)//2 + 1:],
         lambda w: w[:1] + w[2:] if len(w) > 3 else w,
         lambda w: w + w[-1],
-        lambda w: w.replace(w[random.randint(0, len(w)-1)], '', 1) if len(w) > 3 else w,
+        lambda w: w.replace(w[random.randint(0, len(w)-1)], '', 1) if len(w) > 4 else w,
     ]
     words[idx] = random.choice(typo_types)(word)
     return " ".join(words)
@@ -101,9 +91,7 @@ def split_message(text):
         if len(sentences) < 2:
             mid = len(text) // 2
             return [text[:mid].strip(), text[mid:].strip()]
-    parts = []
-    current = []
-    char_count = 0
+    parts, current, char_count = [], [], 0
     for s in sentences:
         if char_count + len(s) > 100 and current:
             parts.append(" ".join(current))
@@ -116,7 +104,8 @@ def split_message(text):
         parts.append(" ".join(current))
     return parts if len(parts) > 1 else [text]
 
-async def generate_ai_response(user_message, author_name, channel_id, lang="id"):
+async def generate_ai_response(user_message, author_name, channel_id, api_key, lang="id"):
+    genai.configure(api_key=api_key)
     model = genai.GenerativeModel("gemini-1.5-flash")
     persona = random.choice(PERSONAS)
     key = channel_id
@@ -151,7 +140,8 @@ async def generate_ai_response(user_message, author_name, channel_id, lang="id")
         response = model.generate_content(system)
         text = response.text.strip()
         text = re.sub(r'^["\']|["\']$', '', text)
-        text = text.replace("Sebagai AI", "").replace("sebagai AI", "").replace("As an AI", "").replace("as an AI", "")
+        for p in ["Sebagai AI", "sebagai AI", "As an AI", "as an AI"]:
+            text = text.replace(p, "")
         text = text.strip()
         return text or random.choice(fallback_messages)
     except Exception as e:
@@ -185,88 +175,112 @@ async def send_human_like(channel, text, reply_to=None):
                     log.info(f"Edited after {edit_delay:.0f}s")
                 except:
                     pass
-
         if i < len(parts) - 1:
             await asyncio.sleep(random.uniform(0.5, 3))
 
-async def process_message(message):
-    if message.author == bot.user:
-        return
+async def process_message(message, channel_config):
+    if message.author == message.guild.me if message.guild else False:
+        return False
     if not message.content or not message.content.strip():
-        return
-
-    channel_id = str(message.channel.id)
-    if Config.CHANNEL_IDS and channel_id not in Config.CHANNEL_IDS:
-        return
-
+        return False
+    if str(message.channel.id) != channel_config.channel_id:
+        return False
     if not is_active_hours():
-        return
+        return False
 
     msg_lower = message.content.lower()
-    is_mention = bot.user in message.mentions
-    is_reply_to_bot = (message.reference
-                       and message.reference.resolved
-                       and message.reference.resolved.author == bot.user)
+    is_mention = message.guild.me in message.mentions if message.guild else False
+    is_reply_to_bot = (message.reference and message.reference.resolved
+                       and message.reference.resolved.author == message.guild.me if message.guild else False)
 
-    if is_mention or is_reply_to_bot:
-        if is_reply_to_bot:
-            log.info(f"Replied to bot by {message.author.name}")
-        important = True
-    else:
-        important = False
+    important = is_mention or is_reply_to_bot
 
     if not important and should_ignore():
-        log.info(f"Ignored: {message.author.name}")
-        return
-
-    if not important and is_on_cooldown(channel_id, str(message.author.id)):
-        log.info(f"Cooldown: {message.author.name}")
-        return
-
+        return False
+    if not important and is_on_cooldown(channel_config.channel_id, str(message.author.id)):
+        return False
     if not important and not is_reply_to_bot and not is_mention:
         is_question = any(k in msg_lower for k in ["?", "kah", "apa", "siapa", "kenapa", "bagaimana", "kapan", "dimana"])
         if not is_question and random.random() < 0.5:
-            log.info(f"Low-interest, ignored: {message.author.name}")
-            return
+            return False
 
-    pre_delay = human_delay(len(message.content))
-    await asyncio.sleep(pre_delay)
+    await asyncio.sleep(human_delay(len(message.content)))
 
-    if Config.USE_AI and Config.GEMINI_API_KEY:
+    if Config.USE_AI and channel_config.api_key:
         response = await generate_ai_response(
-            message.content, message.author.display_name, channel_id, Config.LANGUAGE
+            message.content, message.author.display_name,
+            channel_config.channel_id, channel_config.api_key, Config.LANGUAGE
         )
     else:
         response = random.choice(fallback_messages)
 
     if not response or not response.strip():
-        return
+        return False
 
     await send_human_like(message.channel, response, reply_to=message)
 
-    if channel_id not in message_history:
-        message_history[channel_id] = []
-    message_history[channel_id].append({"author": message.author.display_name, "msg": message.content})
-    if len(message_history[channel_id]) > 20:
-        message_history[channel_id] = message_history[channel_id][-20:]
+    cid = channel_config.channel_id
+    if cid not in message_history:
+        message_history[cid] = []
+    message_history[cid].append({"author": message.author.display_name, "msg": message.content})
+    if len(message_history[cid]) > 20:
+        message_history[cid] = message_history[cid][-20:]
 
-@bot.event
-async def on_ready():
-    log.info(f"Bot online sebagai {bot.user}")
-    log.info(f"Monitored channels: {Config.CHANNEL_IDS}")
-    log.info(f"Human-like config: ignore={Config.IGNORE_CHANCE}%, typo={Config.TYPO_CHANCE}%, edit={Config.EDIT_MESSAGE_CHANCE}%, split={Config.SPLIT_MESSAGE_CHANCE}%")
-    await bot.change_presence(
-        activity=discord.Activity(
-            type=discord.ActivityType.listening,
-            name="obrolan server",
+    return True
+
+def create_bot_instance(channel_config):
+    intents = discord.Intents.default()
+    intents.message_content = True
+    intents.guilds = True
+
+    bot_instance = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+
+    @bot_instance.event
+    async def on_ready():
+        log.info(f"[{channel_config.channel_id}] Bot online: {bot_instance.user}")
+
+        guild_id = None
+        try:
+            channel = await bot_instance.fetch_channel(int(channel_config.channel_id))
+            guild_id = channel.guild.id
+            log.info(f"[{channel_config.channel_id}] Terhubung ke server: {channel.guild.name} | channel: {channel.name}")
+        except:
+            log.warning(f"[{channel_config.channel_id}] Gagal fetch channel info")
+
+        await bot_instance.change_presence(
+            activity=discord.Activity(type=discord.ActivityType.listening, name="obrolan server")
         )
-    )
 
-@bot.event
-async def on_message(message):
-    await process_message(message)
-    await bot.process_commands(message)
+    @bot_instance.event
+    async def on_message(message):
+        if message.author == bot_instance.user:
+            return
+        await process_message(message, channel_config)
+
+    return bot_instance
+
+async def main():
+    configs = Config.validate()
+    log.info(f"Memuat {len(configs)} channel config dari file")
+
+    bots = {}
+    for cfg in configs:
+        token = cfg.token
+        if token not in bots:
+            bots[token] = []
+        bots[token].append(cfg)
+
+    log.info(f"Menjalankan {len(bots)} bot instance")
+
+    tasks = []
+    for token, cfgs in bots.items():
+        for cfg in cfgs:
+            bot_instance = create_bot_instance(cfg)
+            tasks.append(bot_instance.start(token))
+            log.info(f"[{cfg.channel_id}] Starting bot instance...")
+
+    if tasks:
+        await asyncio.gather(*tasks)
 
 if __name__ == "__main__":
-    Config.validate()
-    bot.run(Config.DISCORD_BOT_TOKEN)
+    asyncio.run(main())

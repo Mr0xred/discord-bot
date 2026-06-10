@@ -1,0 +1,7 @@
+# Masukkan Channel ID di sini (satu per baris)
+# Setiap baris = channel_id:index_token:index_apikey
+# index_token = baris ke berapa di token.txt (0 = baris pertama)
+# index_apikey = baris ke berapa di apikey.txt
+# Contoh:
+# 123456789012345678:0:0
+# 987654321098765432:1:0

@@ -3,13 +3,20 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+def read_lines(filename):
+    try:
+        with open(filename, "r") as f:
+            return [line.strip() for line in f if line.strip() and not line.startswith("#")]
+    except FileNotFoundError:
+        return []
+
+class ChannelConfig:
+    def __init__(self, channel_id, token, api_key):
+        self.channel_id = channel_id
+        self.token = token
+        self.api_key = api_key
+
 class Config:
-    DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "")
-    GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-
-    raw_channels = os.getenv("CHANNEL_IDS", "")
-    CHANNEL_IDS = [c.strip() for c in raw_channels.split(",") if c.strip()]
-
     LANGUAGE = os.getenv("LANGUAGE", "id")
     MIN_DELAY = int(os.getenv("MIN_DELAY", "3"))
     MAX_DELAY = int(os.getenv("MAX_DELAY", "10"))
@@ -24,10 +31,41 @@ class Config:
     ACTIVE_END = os.getenv("ACTIVE_END", "22:00")
 
     @classmethod
+    def load_channel_configs(cls):
+        tokens = read_lines("token.txt")
+        channels_raw = read_lines("channel.txt")
+        api_keys = read_lines("apikey.txt")
+
+        if not tokens:
+            t = os.getenv("DISCORD_BOT_TOKEN") or os.getenv("DISCORD_TOKEN", "")
+            if t:
+                tokens = [t]
+        if not api_keys:
+            k = os.getenv("GEMINI_API_KEY", "")
+            if k:
+                api_keys = [k]
+
+        configs = []
+        for entry in channels_raw:
+            parts = entry.split(":")
+            channel_id = parts[0].strip()
+            if not channel_id:
+                continue
+            token_idx = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+            key_idx = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+            token = tokens[token_idx % len(tokens)] if tokens else ""
+            api_key = api_keys[key_idx % len(api_keys)] if api_keys else ""
+            configs.append(ChannelConfig(channel_id, token, api_key))
+        return configs
+
+    @classmethod
     def validate(cls):
-        if not cls.DISCORD_BOT_TOKEN:
-            raise ValueError("DISCORD_BOT_TOKEN tidak boleh kosong!")
-        if cls.USE_AI and not cls.GEMINI_API_KEY:
-            raise ValueError("GEMINI_API_KEY tidak boleh kosong jika USE_AI=true!")
-        if not cls.CHANNEL_IDS:
-            raise ValueError("CHANNEL_IDS tidak boleh kosong!")
+        configs = cls.load_channel_configs()
+        if not configs:
+            raise ValueError("Tidak ada channel config! Isi channel.txt atau CHANNEL_IDS di .env")
+        for c in configs:
+            if not c.token:
+                raise ValueError(f"Token tidak ditemukan untuk channel {c.channel_id}")
+            if not c.api_key and cls.USE_AI:
+                raise ValueError(f"API Key tidak ditemukan untuk channel {c.channel_id}")
+        return configs

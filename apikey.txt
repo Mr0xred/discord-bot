@@ -1,0 +1,3 @@
+# Masukkan Gemini API Key di sini (satu per baris)
+# Contoh:
+# AIzaSyABC123DEF456GHI789JKL
